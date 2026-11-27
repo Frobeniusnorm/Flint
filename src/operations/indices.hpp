@@ -26,10 +26,11 @@ struct IndexAtom {
 		std::string name;			 // a variable needs a name
 		unsigned int depth;			 // depth (regarding nested loops)
 		bool inlined; // whether the value only exists where it is read
+		bool loop_var; // whether this index iterates in a loop / for kernel dispatch
 		IndexAtom() = default;
 		IndexAtom(std::pair<long, long> bound, std::string name,
-				  unsigned int depth, bool inlined = false)
-			: bound(bound), name(name), depth(depth), inlined(inlined) {}
+				  unsigned int depth, bool inlined = false, bool loop = false)
+			: bound(bound), name(name), depth(depth), inlined(inlined), loop_var(loop) {}
 };
 /**
  * Holds an expression a + c1 * atom1 + c2 * atom2 + ...

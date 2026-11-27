@@ -219,7 +219,7 @@ static int unslide_atom(OCLLazyCodegenState &state, const string &name,
 	for (int i = state.index_atoms.size() - 1; i >= 0; i--)
 		if (state.index_atoms[i].name == name)
 			return i;
-	return state.add_atom(name, 0, hi, depth);
+	return state.add_atom(name, 0, hi, depth, false, true);
 }
 // An element x is part of the windows w = x / step - j whose offset
 // x % step + j * step is still inside of them, for the j below

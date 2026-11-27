@@ -73,9 +73,9 @@ struct IndexCode {
 		 * Registers an unknown for the index calculations and returns its id
 		 */
 		int add_atom(const std::string &name, long lo, long hi, int depth,
-					 bool inlined = false) {
+					 bool inlined = false, bool loop = false) {
 			index_atoms.emplace_back(std::pair<long, long>{lo, hi}, name, depth,
-									 inlined);
+									 inlined, loop);
 			return index_atoms.size() - 1;
 		}
 		/** The innermost loop an expression depends on */

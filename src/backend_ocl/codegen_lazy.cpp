@@ -193,6 +193,51 @@ static int layoutDimension(const FGraphNode *node, const IndexCode &state,
 		stride *= op.shape[i];
 	return stride >= 16 ? dim : -1;
 }
+/**
+ * Sorts the dimensions by which atoms they use and how much stride they have
+ * per kernel.
+ */
+std::vector<int> optimal_memory_layout(const IndexCode &map,
+									   const OCLLazyCodegenState &state) {
+	auto atom_depth = [state](const int atom) {
+		// TODO add the launch ids: every depth + largest launch id and the
+		// launch ids get 0, 1, and 2
+		return state.index_atoms[atom].depth;
+	};
+	auto depth_of = [state, atom_depth](const IndexExpr &expr) {
+		unsigned int depth = 0;
+		for (const auto &[c, atom] : expr.exprs)
+			depth = std::max(depth, atom_depth(atom));
+		return depth;
+	};
+	auto deepest_atom_and_coeff = [state, atom_depth,
+								   depth_of](const IndexExpr &expr) {
+		int max_depth = depth_of(expr);
+		int coeff = 0;
+		for (auto [c, a] : expr.exprs) {
+			if (atom_depth(a) == max_depth) {
+				coeff += c;
+			}
+		}
+		return std::pair{max_depth, coeff};
+	};
+	std::vector<int> transpositions(map.index_atoms.size());
+	for (int i = 0; i < transpositions.size(); i++)
+		transpositions[i] = i;
+	std::sort(transpositions.begin(), transpositions.end(),
+			  [map, deepest_atom_and_coeff](int a, int b) {
+				  auto [a_da, a_dc] =
+					  deepest_atom_and_coeff(map.index_map.expr_per_dim[a]);
+				  auto [b_da, b_dc] =
+					  deepest_atom_and_coeff(map.index_map.expr_per_dim[a]);
+				  if (a_da < b_da)
+					  return true;
+				  if (a_da == b_da && a_dc < b_dc)
+					  return true;
+				  return false;
+			  });
+	return transpositions;
+}
 std::string
 generateCode(FGraphNode *root_node,
 			 std::list<std::pair<FGraphNode *, std::string>> &parameters,
@@ -378,7 +423,8 @@ generateCode(FGraphNode *root_node,
 			// items better
 			FGraphNode *source = node;
 			IndexMap source_map = state.index_map;
-			const int last = layoutDimension(node, state, root_entries, fastest);
+			const int last =
+				layoutDimension(node, state, root_entries, fastest);
 			if (last >= 0) {
 				source = layoutCopy(node, last);
 				auto &coords = source_map.expr_per_dim;
