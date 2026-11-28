@@ -55,10 +55,10 @@ static inline int reducing(const FGraphNode *node, std::string name,
 									   .expr_per_dim[red_dim]
 									   .exprs[0]
 									   .second];
-	opening += ";\nfor(" + compiler_state.type_of(i.bound) + " " +
-				  i.name + " = 0; " + i.name + " < " +
-				  to_string(prev->operation.shape[red_dim]) + "; " +
-				  i.name + "++){\n";
+	opening += ";\nfor(" + compiler_state.type_of(i.bound) + " " + i.name +
+			   " = 0; " + i.name + " < " +
+			   to_string(prev->operation.shape[red_dim]) + "; " + i.name +
+			   "++){\n";
 	compiler_state.insert_code(opening, true);
 	Twine reduce_code;
 	switch (op_type) {
@@ -197,9 +197,9 @@ bool reducing_mutate_index(const FGraphNode *node, OCLLazyCodegenState &state) {
 	const int dim = ((int *)node->operation.additional_data)[0];
 	const FOperation pred = node->predecessors[0]->operation;
 	// generate new Atom
-	int new_ax =
-		state.add_atom("red_index_" + to_string(state.index_atoms.size()), 0,
-					   pred.shape[dim] - 1, state.index_map.current_depth + 1);
+	int new_ax = state.add_atom(
+		"red_index_" + to_string(state.index_atoms.size()), 0,
+		pred.shape[dim] - 1, state.index_map.current_depth + 1, false, true);
 	// add the new index to the index map for the new dimension
 	IndexMap old_map = state.index_map;
 	IndexMap new_map;

@@ -1,83 +1,68 @@
-Improvements:
-Measurements and their reasoning are in `PERFORMANCE.md`. mnist: 32.4 ms/batch
-today, ~10-12 ms reachable with the steps below, hardware floor 3-5 ms.
+Improvements (mnist, Release, RX 6900 XT: HEAD 12.7 ms -> 7.5 ms per batch, PyTorch/ROCm 9.5 ms):
 
-Done: symbolic indices. Every operation carries coordinates per dimension and
-maps them with `mutate_index` (elementwise, reduce, reshape/flatten, transpose,
-repeat, slice, sliding window, extend, concat, inverse broadcasting); only loads
-flatten. A load drops its modulo when the flattened map's bound proves it is in
-range. 3D launch via `launchRange`.
+GPU kernels
+4. Several outputs per work item (register blocking). Largest remaining gain: by hand
+ conv2 forward 0.56 -> 0.30 ms (4 output channels), weight gradient 1.8 -> 0.35 ms
+ (8 outputs, chunks), input gradient not explored. Needs accumulator arrays, an inner
+ loop over the outputs, a smaller launch range.
+5. Layout copies: only the dimension of the first launch id is moved last. Sort all
+ dimensions by atom speed (innermost launch id fastest, then loops inner to outer);
+ `IndexCode::flatten` folds only trailing blocks. Forward and input gradient want
+ opposite weight layouts (0.8 ms vs 2.4 ms), so the node's own data stays untouched.
+6. Loop interchange: the innermost loop should walk the smallest stride.
+7. Local memory tiling: a work group staging a load that does not depend on a launch
+ id. Measured on mnist with a hand-written kernel: no gain. Revisit with a heavier
+ workload (matmul-shaped, attention). Needs explicit local sizes (`oclimpl.cpp`, TODO
+ there): group size a multiple of the preferred multiple, pad the global range, guard
+ every id separately, predicate instead of early return once barriers exist, local
+ size in the kernel cache key if tile sizes are constants.
+8. `MIN_REDUCTION_PARALLELISM` (`graph.cpp`, 1 << 20): a GPU is saturated at ~70k work
+ items, lowering it made no measurable difference since the loops are nested. Retune
+ on a second workload.
+9. Unexplained: why the write index from coordinates is faster (weight gradient 1.8 ->
+ 1.3 ms in the harness), why the weight gradient is 1.8 ms in the app but 1.3 ms by
+ hand.
+10. CPU side of a batch: code generation ~0.1 ms per execution in Debug, cache lookup
+ ~0.2 ms. A structural hash of the graph instead of the full source as cache key.
 
-In order of expected gain on mnist:
+Scheduler (`execute_subgraphs` in `graph.cpp`)
+11. `fCalculateGradients` still executes adjoints at construction time
+ (`gradients.cpp:184`, `worth_materializing` in `utils.hpp`). The gradient-context
+ signal in `estimate_evals` is a stopgap for it.
+12. `fExecuteGraphs` for several roots (loss and all new weights of the trainer in one
+ call instead of `materialize_graph` per node), the scheduler on the union of the
+ graphs.
+13. Multi-output kernels: side results exist for nodes read at the root's index; nodes
+ in another iteration space (below a reduction) still get a kernel of their own.
+14. Constants (`MATERIALIZE_COST`, `LAUNCH_COST`, `WORK_ITEM_LIMIT`, `MIN_WORK_ITEMS`)
+ are tuned on mnist only.
+15. Max/min/mul reductions are not split over the axes a flatten merged (every level
+ needs its own gradient mask, it was slower). `findex_set` still executes indices and
+ values at construction time.
 
-1. Coalesced copy of the conv weight (~7 ms, conv2 forward 10.5 -> 3.2 ms).
- The weight load is `P0[288 * oc + r]` with oc = id0. Generalize
- `materialize_permutations` from "FTRANSPOSE below a reduction" to the rule in
- PERFORMANCE.md 3.4, decided per load from the coefficient of the id0 atom:
- stored data, stride >= 128 bytes, no launch order fixes it,
- `executions * 4 ps > 0.056 ms + 2 * bytes / 200 GB/s`. Cache the copy per
- source buffer, invalidate on write, so forward and backward share it.
- Not "always when the coefficient is > 1": below 128 bytes it gains nothing,
- and with few executions the strided layout is faster (down to 0.29x).
- Make the copy an ordinary `FTRANSPOSE` node that is executed, like
- `materialize_permutations` does. Flint's code for it is the naive form, which
- is fine below ~1 MB (conv weight, 72 KB: 0.0022 ms naive vs 0.0019 tiled, both
- far below the 0.056 ms launch). From 1 MB up it is 10-150x slower than a copy:
- then emit a hand-written kernel for root kernels that are a pure permutation of
- stored data (32x32 local tiles, 32x8 threads, diagonal block order; leading
- dimensions on id2). Tiling (5.) will not produce it on its own: it stages loads
- that are *reused* across a launch id, and a transpose's load depends on every
- id. Later fold it into tiling as "stage for coalescing". No OpenCL copy
- function is cheaper, `clEnqueueCopyBufferRect` cannot express a transpose.
- Stopgap: tiling (5.) absorbs the layout for contractions (0.70 vs 0.61 ms).
-2. Loop nests instead of div/mod on loop atoms (conv2 forward 3.2 -> 1.3 ms on
- top of 1., 2x on its own). A reshape that splits a reduce's loop atom by exact
- factors (288 = 3*3*32) should turn the loop into a nest, so the coordinates are
- loop variables and the addresses step by their stride (hoisting). Same for the
- `/ 11`, `/ 121` per iteration in the weight gradient. Touches the loop emission
- of `reducing()`.
-3. Launch order from a cost model (the fused pool/transpose kernel 0.118 ->
- 0.047 ms). `launchRange` always puts id0 on the innermost output dimension.
- The heuristic is spelled out in PERFORMANCE.md 3.5: per id0 candidate, cache
- lines per wavefront for every access times its executions; switch only at
- >= 1.5x and >= 8192 work items. Never a fixed rule: the swapped order makes
- conv forward 4x slower. Comes before 1. in the decision (it is free), after it
- in gain.
-4. Remaining index work:
- - Inverse broadcasting still divides the flat offset by `iv` and splits it
-   again (`codegen_lazy.cpp`); as coordinates this is dropping the trailing
-   ones, no division.
- - `IndexImpl`, `SetIndexImpl`, `UnslideWindowImpl` are on the flat path.
- - CSE: `collectReusable`/`same_index` still use `passesIndexOn`; with maps it
-   is equality of coordinates, which also works inside loops.
- - Cleanup once nothing takes the flat path: `index_defs`, `index_bound`,
-   `pred_index_bound`, `same_index`, the `index_mod`/`index_div`/
-   `index_coordinate` helpers.
-5. Tiling (conv2 forward 0.61 ms tiled, 17x over today; the only fix for the
- 8.8 ms weight gradient, which is already coalesced). A load whose address does
- not depend on a launch id is shared by the work group along that id -> stage it
- in local memory. First the contraction `reduce_sum(mul(broadcast, broadcast))`
- (conv weight gradients, matmul), then sliding window tiles with halo. Loop order
- and tile sizes are not expressible in the index maps, the loop nest needs to be
- its own data. Needs explicit local sizes:
- - group size (product over all dims) multiple of the preferred multiple, at most
-   CL_KERNEL_WORK_GROUP_SIZE, per dim at most CL_DEVICE_MAX_WORK_ITEM_SIZES
- - pad the global range, guard every id separately (not the flat index), predicate
-   instead of early return once barriers exist
- - local size belongs into the kernel cache key when tiles are compile time constants
-6. Register blocking (each work item a small output block), then tune tile sizes.
- Afterwards revisit the graph level split reduction and `reduce_operation`'s eager
- barrier, the split currently depends on that barrier.
-7. Host overhead (~4 ms of 32): 57 kernels per batch, a small one costs 0.056 ms
- in Flint against 0.023 ms for a bare enqueue + `clFinish`, and 0.014 ms
- without the `clFinish` per kernel.
+Index representation (`mutate_index`)
+16. Every operation maps its parameters through `mutate_index` now (inverse broadcasting
+ included, aligned at the front); the flat path and its helpers (`index_defs`,
+ `index_bound`, `index_mod`, ...) are gone. `IndexImpl` and `SetIndexImpl` push their
+ parameters themselves (`OCL_LAZY_DONT_PUSH_PREDS`), they need a runtime value as an atom.
+17. CSE still decides with `same_index` / `passesIndexOn` / `collectReusable`: a node is
+ shared only on paths that pass the root's index on. With maps it becomes an equality
+ of coordinates, which also works inside loops (needs scoping: a definition has to
+ dominate all its uses).
 
-Rules that still hold while operations take the flat path:
-- Save and restore `index` around a folded node, outside the operation's own
-  `old_index` save (the parent and siblings still read it).
-- Queue the fold before `generate_ocl_lazy` runs (`push_front`: later pushed is
-  earlier in the code); prepend the restore before the call.
-- `expr_per_dim` must carry a correct bound, nothing recomputes it: a too tight
-  bound drops a range test (slice without `derive_bound` read past an extend).
-- A condition (extend, concat) encloses the whole parameter subtree as a block,
-  never an early `return`: every work item has to reach a barrier.
+Features
+18. Deep learning layers for denoising / vision (NAFNet as first target): depthwise
+ (grouped) convolution (`fconvolve` mixes all channels), LayerNorm layer (compose from
+ reduce, `sqrt`; ONNX mapping), PixelShuffle (reshape + transpose), L1 loss, AdamW,
+ LR schedule, gradient clipping, weight EMA. Data: RAW / 16-bit input (preprocess
+ outside, custom `DataLoader`), noise synthesis on the GPU, tiled inference with
+ overlap. Use it as the second benchmark next to mnist.
+19. Data types FP16, INT16, INT8 (FP8 only if there is hardware for it). Suggestion: as
+ storage types first (convert on load and store in the kernel and on the CPU, compute
+ in FLOAT32 / INT32): dtype enum, codegen load/store, CPU conversion, serialization,
+ image and ONNX loaders. Real FP16 arithmetic needs `cl_khr_fp16`; INT8 inference needs
+ scales and int32 accumulation, which is more than a dtype.
+20. Faster CPU backend with x86 code generation (asmjit, vector instructions). The CPU
+ backend executes node by node without fusion, so it is memory bound; it only pays
+ off if it uses the same fused graph and index maps as the GPU codegen, i.e. a second
+ emitter. Measure the OpenCL backend on pocl first.
