@@ -118,66 +118,35 @@ collectInsideUses(FGraphNode *root) {
 	}
 	return uses;
 }
-/** Copies of stored nodes with one of their dimensions moved to the end, by
- * the node they were copied from: (the dimension, the copy). Neighbouring work
- * items are executed together, if they read neighbouring entries that is one
- * memory access instead of one per work item. */
-static std::unordered_map<const FGraphNode *,
-						  std::vector<std::pair<int, FGraphNode *>>>
-	layout_copies;
+/** Copies of stored nodes with permuted dimensions, by the node they were
+ * copied from: (the permutation, the copy). */
+static std::unordered_map<
+	const FGraphNode *, std::vector<std::pair<std::vector<int>, FGraphNode *>>>
+	layout_transpositions;
 /** Larger nodes are not copied */
 static const size_t MAX_LAYOUT_COPY = 1 << 20;
 /** How often each entry has to be read for a copy to pay off */
 static const size_t MIN_LAYOUT_READS = 64;
 void freeLayoutCopies(const FGraphNode *node) {
-	const auto copies = layout_copies.find(node);
-	if (copies == layout_copies.end())
+	const auto copies = layout_transpositions.find(node);
+	if (copies == layout_transpositions.end())
 		return;
 	for (const auto &[dim, copy] : copies->second)
 		if (--copy->reference_counter == 0)
 			fFreeGraph(copy);
-	layout_copies.erase(copies);
+	layout_transpositions.erase(copies);
 }
-/** The copy of `node` with dimension `dim` moved to the end */
-static FGraphNode *layoutCopy(FGraphNode *node, int dim) {
-	auto &copies = layout_copies[node];
-	for (const auto &[d, copy] : copies)
-		if (d == dim)
-			return copy;
-	std::vector<int> order;
-	for (int i = 0; i < node->operation.dimensions; i++)
-		if (i != dim)
-			order.push_back(i);
-	order.push_back(dim);
-	// the copy may not hold the node alive, so it is no part of a gradient
-	const bool in_context = fIsGradientContext();
-	if (in_context)
-		fStopGradientContext();
-	FGraphNode *copy =
-		fOptimizeMemory(fExecuteGraph(ftranspose(node, order.data())));
-	if (in_context)
-		fStartGradientContext();
-	copy->reference_counter++;
-	layout_copies[node].push_back({dim, copy});
-	return copy;
-}
-/** The dimension of the stored `node` that should be its last one: the one
- * that changes between neighbouring work items (which is `fastest`, the atom
- * of the first launch id), if their entries are more than a cache line apart.
- * -1 if the layout is fine or a copy would not pay off. */
-static int layoutDimension(const FGraphNode *node, const IndexCode &state,
-						   size_t root_entries, int fastest) {
+/** Does a layout copy pay off? The node has to be small and read often. */
+static bool layoutPaysOff(const FGraphNode *node, const IndexCode &state,
+						  size_t root_entries) {
 	const FOperation &op = node->operation;
-	if (fastest < 0 || op.dimensions < 2 ||
-		state.index_map.expr_per_dim.size() != (size_t)op.dimensions)
-		return -1;
 	size_t entries = 1, reads = root_entries;
 	int dim = -1;
 	std::unordered_set<int> loops;
 	for (int i = 0; i < op.dimensions; i++) {
 		entries *= op.shape[i];
 		for (const auto &[c, atom] : state.index_map.expr_per_dim[i].exprs) {
-			if (atom == fastest)
+			if (atom == 0)
 				dim = i;
 			// each loop the address depends on reads the node again
 			const IndexAtom &ia = state.index_atoms[atom];
@@ -185,32 +154,50 @@ static int layoutDimension(const FGraphNode *node, const IndexCode &state,
 				reads *= ia.bound.second - ia.bound.first + 1;
 		}
 	}
-	if (dim < 0 || dim == op.dimensions - 1 || entries > MAX_LAYOUT_COPY ||
-		reads < MIN_LAYOUT_READS * entries)
-		return -1;
 	size_t stride = 1;
 	for (int i = dim + 1; i < op.dimensions; i++)
 		stride *= op.shape[i];
-	return stride >= 16 ? dim : -1;
+	return dim >= 0 && dim < op.dimensions - 1 && stride >= 16 &&
+		   entries <= MAX_LAYOUT_COPY && reads >= MIN_LAYOUT_READS * entries;
 }
+static FGraphNode *layoutCopy(FGraphNode *node,
+							  std::vector<int> transpositions) {
+	auto &copies = layout_transpositions[node];
+	for (const auto &[d, copy] : copies)
+		if (d == transpositions)
+			return copy;
+	const bool in_context = fIsGradientContext();
+	if (in_context)
+		fStopGradientContext();
+	FGraphNode *copy =
+		fOptimizeMemory(fExecuteGraph(ftranspose(node, transpositions.data())));
+	if (in_context)
+		fStartGradientContext();
+	copy->reference_counter++;
+	layout_transpositions[node].push_back({transpositions, copy});
+	return copy;
+}
+
 /**
  * Sorts the dimensions by which atoms they use and how much stride they have
- * per kernel.
+ * per kernel
  */
-std::vector<int> optimal_memory_layout(const IndexCode &map,
+std::vector<int> optimal_memory_layout(FOperation root_op,
 									   const OCLLazyCodegenState &state) {
-	auto atom_depth = [state](const int atom) {
-		// TODO add the launch ids: every depth + largest launch id and the
-		// launch ids get 0, 1, and 2
+	auto atom_depth = [&state, &root_op](const int atom) {
+		for (unsigned int i = 0; i < root_op.dimensions; i++) {
+			if (state.index_atoms[atom].name == "index_dim" + std::to_string(i))
+				return 1000 + i; // the loops run in lockstep, lol, i hate gpus
+		}
 		return state.index_atoms[atom].depth;
 	};
-	auto depth_of = [state, atom_depth](const IndexExpr &expr) {
+	auto depth_of = [&state, atom_depth](const IndexExpr &expr) {
 		unsigned int depth = 0;
 		for (const auto &[c, atom] : expr.exprs)
 			depth = std::max(depth, atom_depth(atom));
 		return depth;
 	};
-	auto deepest_atom_and_coeff = [state, atom_depth,
+	auto deepest_atom_and_coeff = [&state, atom_depth,
 								   depth_of](const IndexExpr &expr) {
 		int max_depth = depth_of(expr);
 		int coeff = 0;
@@ -221,21 +208,21 @@ std::vector<int> optimal_memory_layout(const IndexCode &map,
 		}
 		return std::pair{max_depth, coeff};
 	};
-	std::vector<int> transpositions(map.index_atoms.size());
+	std::vector<int> transpositions(state.index_map.expr_per_dim.size());
 	for (int i = 0; i < transpositions.size(); i++)
 		transpositions[i] = i;
-	std::sort(transpositions.begin(), transpositions.end(),
-			  [map, deepest_atom_and_coeff](int a, int b) {
-				  auto [a_da, a_dc] =
-					  deepest_atom_and_coeff(map.index_map.expr_per_dim[a]);
-				  auto [b_da, b_dc] =
-					  deepest_atom_and_coeff(map.index_map.expr_per_dim[a]);
-				  if (a_da < b_da)
-					  return true;
-				  if (a_da == b_da && a_dc < b_dc)
-					  return true;
-				  return false;
-			  });
+	std::stable_sort(transpositions.begin(), transpositions.end(),
+					 [state, deepest_atom_and_coeff](int a, int b) {
+						 auto [a_da, a_dc] = deepest_atom_and_coeff(
+							 state.index_map.expr_per_dim[a]);
+						 auto [b_da, b_dc] = deepest_atom_and_coeff(
+							 state.index_map.expr_per_dim[b]);
+						 if (a_da < b_da)
+							 return true;
+						 if (a_da == b_da && a_dc < b_dc)
+							 return true;
+						 return false;
+					 });
 	return transpositions;
 }
 std::string
@@ -288,8 +275,6 @@ generateCode(FGraphNode *root_node,
 			found++;
 		}
 	}
-	// the atom of the first launch id, neighbouring work items differ in it
-	const int fastest = state.index_atoms.empty() ? -1 : 0;
 	const string &itype = state.index_type;
 	// we use breadth first search to traverse to operation graph
 	list<CodegenTask> &todo = state.todo;
@@ -423,13 +408,23 @@ generateCode(FGraphNode *root_node,
 			// items better
 			FGraphNode *source = node;
 			IndexMap source_map = state.index_map;
-			const int last =
-				layoutDimension(node, state, root_entries, fastest);
-			if (last >= 0) {
-				source = layoutCopy(node, last);
+			std::vector<int> optimal_transpose;
+			if (layoutPaysOff(node, state, root_entries))
+				optimal_transpose =
+					optimal_memory_layout(root_node->operation, state);
+			bool is_trivial_transpose = true;
+			for (int i = 0; i < optimal_transpose.size(); i++)
+				if (optimal_transpose[i] != i) {
+					is_trivial_transpose = false;
+					break;
+				}
+			if (!is_trivial_transpose) {
+				source = layoutCopy(node, optimal_transpose);
 				auto &coords = source_map.expr_per_dim;
-				coords.push_back(coords[last]);
-				coords.erase(coords.begin() + last);
+				auto old_coords = coords;
+				// dimension i of the copy is dimension perm[i] of the node
+				for (int i = 0; i < coords.size(); i++)
+					coords[i] = old_coords[optimal_transpose[i]];
 			}
 			if (assigned_params.find(source) == assigned_params.end()) {
 				size_t pid = assigned_params.size();
