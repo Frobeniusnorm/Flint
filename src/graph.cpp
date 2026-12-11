@@ -20,6 +20,7 @@
 #include "utils.hpp"
 #include <cmath>
 #include <cstring>
+#include <flint/flint.h>
 #include <list>
 #include <stdlib.h>
 #include <string>
@@ -1636,6 +1637,52 @@ FGraphNode *fconvolve(FGraphNode *a, FGraphNode *kernel,
 	}
 	// reduce elements_in_window, which leaves the shape of the result
 	return freduce_sum(conv, result_dims);
+}
+FGraphNode *fdepth_convolve(FGraphNode *a, FGraphNode *kernel,
+							const unsigned int *steps) {
+	const FOperation ao = a->operation;		 // [spatial_1, ..., spatial_n,  C]
+	const FOperation bo = kernel->operation; // [kernel_1, ..., kernel_n, C]
+	const size_t C = bo.shape[bo.dimensions - 1];
+	if (ao.dimensions != bo.dimensions && ao.dimensions != bo.dimensions - 1) {
+		setErrorType(INCOMPATIBLE_SHAPES);
+		flogging(F_ERROR,
+				 "Incompatible shapes in convolution! Image and Kernel have "
+				 "illegal combination of dimensionalities!");
+		return nullptr;
+	}
+	if (ao.shape[ao.dimensions - 1] != bo.shape[bo.dimensions - 1]) {
+		setErrorType(INCOMPATIBLE_SHAPES);
+		flogging(F_ERROR,
+				 "Incompatible shapes in convolution! Image and Kernel should "
+				 "have same shape in their last dimension!");
+		return nullptr;
+	}
+	const bool multidepth = ao.dimensions < bo.dimensions;
+	// create sliding windows of a
+	// fsliding_window, window sizes are [kernel_1, ..., kernel_n, C]
+	unsigned int actual_steps[ao.dimensions];
+	for (int i = 0; i < ao.dimensions - 1; i++)
+		actual_steps[i] = steps[i];
+	actual_steps[ao.dimensions - 1] = C;
+	FGraphNode *windows = fsliding_window(a, bo.shape, actual_steps);
+	windows = fmul(windows, kernel);
+	// reduce the kernel dimensions
+	for (int i = 0; i < bo.dimensions - 1; i++) {
+		windows = freduce_sum(
+			windows,
+			1); // TODO or is windows->operation.dimensions - 2 more efficient?
+	}
+	// reshape window axis
+	size_t final_shape[ao.dimensions];
+	for (int i = 0; i < ao.dimensions - 1; i++) {
+		size_t window_size = a->operation.shape[i] - bo.shape[i] + 1;
+		window_size = window_size % actual_steps[i] == 0
+						  ? window_size / actual_steps[i]
+						  : window_size / actual_steps[i] + 1;
+		final_shape[i] = window_size;
+	}
+	final_shape[ao.dimensions - 1] = C;
+	return freshape(windows, final_shape, ao.dimensions);
 }
 FGraphNode *frandom(const size_t *shape, const int dimensions) {
 	return frandom_type(shape, dimensions, F_FLOAT64);

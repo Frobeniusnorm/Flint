@@ -805,8 +805,8 @@ template <typename T, unsigned int n> struct Tensor {
 			}
 			ns[ns.size() - 2] = x;
 			ns[ns.size() - 1] = z;
-			return Tensor < stronger_return<K>,
-				   k >= n ? k : n > (fmatmul(node, other.node), ns);
+			return Tensor<stronger_return<K>, k >= n ? k : n>(
+				fmatmul(node, other.node), ns);
 		}
 		/**
 		 * Converts this Tensor (and the underlying data) to type `K` given in
@@ -1559,6 +1559,27 @@ template <typename T, unsigned int n> struct Tensor {
 			for (int i = 0; i < n - 1; i++)
 				steps_arr[i] = i < num_steps ? steps_arr_par[i] : 1;
 			return convolve_array(kernel, steps_arr);
+		}
+		/** TODO */
+		template <typename K, typename... args>
+		Tensor<stronger_return<K>, n>
+		depth_convolve(const Tensor<K, n> &kernel, const args... steps) const {
+			constexpr size_t num_steps = sizeof...(args);
+			static_assert(
+				num_steps <= n - 1,
+				"A convolve operation may only have n-1 number of steps (one "
+				"for each dimension except the last)!");
+			std::array<unsigned int, num_steps> steps_arr_par{
+				static_cast<unsigned int>(steps)...};
+			std::array<unsigned int, n - 1> steps_arr;
+			for (int i = 0; i < n - 1; i++)
+				steps_arr[i] = i < num_steps ? steps_arr_par[i] : 1;
+			FGraphNode *nc = fdepth_convolve(node, kernel.get_graph_node(),
+											 steps_arr.data());
+			std::array<size_t, n> new_shape;
+			std::copy_n(nc->operation.shape, new_shape.size(),
+						new_shape.begin());
+			return Tensor<stronger_return<K>, new_shape.size()>(nc, new_shape);
 		}
 		/**
 		 * Selects single elements with a index-tensor (integer tensor

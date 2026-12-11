@@ -995,7 +995,7 @@ FGraphNode *ftranspose(FGraphNode *a, int *transpositions);
  * shape will be calculated correspondingly). If you want to modify this
  * behaviour (i.e. include padding) you can use `extend`, `slice` or similar.
  *
- * The resulting Tensor will therefor have a shape with dimensionality `n - 1`
+ * The resulting Tensor will therefore have a shape with dimensionality `n - 1`
  * if kernel is also `n` dimensional and size of `(shape[i] -
  * kernel.get_shape()[i] - 1) / steps[i]` if `(shape[i] - kernel.get_shape()[i]
  * - 1)` is divisable by `steps[i]` else `(shape[i] - kernel.get_shape()[i] - 1)
@@ -1006,6 +1006,10 @@ FGraphNode *ftranspose(FGraphNode *a, int *transpositions);
  */
 FGraphNode *fconvolve(FGraphNode *a, FGraphNode *kernel,
 					  const unsigned int *steps);
+
+/** TODO
+ */
+FGraphNode *fdepth_convolve(FGraphNode *a, FGraphNode *kernel, const unsigned int* steps);
 
 /**
  * Selects single elements with a index-tensor (integer tensor containing
