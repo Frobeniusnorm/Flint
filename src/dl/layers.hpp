@@ -1,6 +1,7 @@
 #ifndef ONNX_LAYERS
 #define ONNX_LAYERS
 #include "onnx.proto3.pb.h"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <stdexcept>
@@ -129,8 +130,19 @@ struct Variable : public LayerGraph {
 			FGraphNode *node =
 				frandom_type(shape.data(), shape.size(), F_FLOAT32);
 			FGraphNode *scaled =
-				fsub_cf(fmul_cf(node, (maxval - minval)), minval);
+				fadd_cf(fmul_cf(node, (maxval - minval)), minval);
 			return new Variable(scaled);
+		}
+		/** Uniform in `[-1/sqrt(fan_in), 1/sqrt(fan_in))`. If
+		 * `fan_in` is 0 it is computed from the shape. */
+		static Variable *fromFanInUniform(std::vector<size_t> shape,
+										  unsigned int fan_in = 0) {
+			if (!fan_in) {
+				unsigned int fan_out;
+				compute_fans(shape, fan_in, fan_out);
+			}
+			const float limit = 1.0f / std::sqrt((float)fan_in);
+			return fromUniformRandom(shape, -limit, limit);
 		}
 		static Variable *fromGlorotUniform(std::vector<size_t> shape) {
 			unsigned int fan_in, fan_out;
@@ -338,6 +350,10 @@ convolve_shape_transform(const std::vector<size_t> in,
  */
 struct Convolve : public LayerGraph {
 		static int conv_no;
+		/** If set, convolutions with a kernel of spatial size 1, stride 1 and
+		 * no padding are calculated as a matrix multiplication over the
+		 * channels instead of with `fconvolve`. */
+		static bool pointwise_as_matmul;
 		std::vector<unsigned int> stride, padding;
 		Convolve() : LayerGraph(1) {
 			name = "Conv" + std::to_string(conv_no++);
@@ -590,6 +606,154 @@ struct Connected : public LayerGraph {
 			return {output};
 		}
 };
+/** Elementwise multiplication of two inputs. Dimensions of size 1 are
+ * broadcast to the size of the other input (e.g. `[batch, h, w, c] * [batch,
+ * 1, 1, c]`), a lower dimensional input is broadcast along the leading
+ * dimensions (e.g. `[batch, h, w, c] * [c]`).
+ */
+struct Mul : public LayerGraph {
+		static int mul_no;
+		Mul() : LayerGraph(1) { name = "Mul" + std::to_string(mul_no++); }
+		Mul(LayerGraph *a, LayerGraph *b) : LayerGraph({a, b}) {
+			name = "Mul" + std::to_string(mul_no++);
+		}
+		void forward() override;
+		void deserialize_to_onnx(onnx::NodeProto *node) override {
+			node->set_op_type("Mul");
+		}
+		std::vector<std::vector<size_t>> propagate_shape(
+			const std::vector<std::vector<size_t>> &input) override {
+			const std::vector<size_t> &a = input[0], &b = input[1];
+			if (a.size() != b.size())
+				return {a.size() > b.size() ? a : b};
+			std::vector<size_t> out(a.size());
+			for (size_t i = 0; i < a.size(); i++)
+				out[i] = std::max(a[i], b[i]);
+			return {out};
+		}
+};
+/** Layer normalization over the channel (last) dimension.
+ * Every position of the input `[batch, spatial..., channels]` is normalized to
+ * zero mean and unit variance over its channels, then scaled by `gamma` and
+ * shifted by `beta` (both `[channels]`).
+ */
+struct LayerNorm : public LayerGraph {
+		static int lnorm_no;
+		float epsilon;
+		LayerNorm(float epsilon = 1e-6f) : LayerGraph(1), epsilon(epsilon) {
+			name = "LayerNorm" + std::to_string(lnorm_no++);
+		}
+		LayerNorm(Variable *gamma, Variable *beta, float epsilon = 1e-6f)
+			: LayerGraph({gamma, beta}), epsilon(epsilon) {
+			name = "LayerNorm" + std::to_string(lnorm_no++);
+		}
+		void forward() override;
+		void deserialize_to_onnx(onnx::NodeProto *node) override {
+			node->set_op_type("LayerNormalization");
+			auto attr_ax = node->add_attribute();
+			attr_ax->set_name("axis");
+			attr_ax->set_i(-1);
+			auto attr_eps = node->add_attribute();
+			attr_eps->set_name("epsilon");
+			attr_eps->set_f(epsilon);
+		}
+};
+/** Depthwise convolution layer (every channel is convolved with its own
+ * filter, i.e. a grouped convolution with one group per channel).
+ * The input has `[batch, h, w, ..., channels]`, the kernel `[1, p, q, ...,
+ * channels]`, the optional bias `[channels]`. The output keeps the number of
+ * channels, `stride` and `padding` work like for `Convolve`.
+ */
+struct DepthwiseConvolve : public LayerGraph {
+		static int dconv_no;
+		std::vector<unsigned int> stride, padding;
+		DepthwiseConvolve() : LayerGraph(1) {
+			name = "DepthwiseConv" + std::to_string(dconv_no++);
+		}
+		DepthwiseConvolve(std::vector<unsigned int> stride,
+						  std::vector<unsigned int> padding, Variable *kernel,
+						  Variable *bias)
+			: LayerGraph({kernel, bias}), stride(stride), padding(padding) {
+			name = "DepthwiseConv" + std::to_string(dconv_no++);
+		}
+		void forward() override;
+		void deserialize_to_onnx(onnx::NodeProto *node) override {
+			node->set_op_type("Conv");
+			deserialize_stride_and_padding(node, stride, padding);
+			// one group per channel, i.e. the last dimension of the kernel
+			const Variable *kernel = incoming.size() > 1
+										 ? dynamic_cast<Variable *>(incoming[1])
+										 : nullptr;
+			if (kernel && kernel->node) {
+				auto attr = node->add_attribute();
+				attr->set_name("group");
+				attr->set_i(kernel->node->operation
+								.shape[kernel->node->operation.dimensions - 1]);
+			}
+		}
+		std::vector<std::vector<size_t>> propagate_shape(
+			const std::vector<std::vector<size_t>> &input) override {
+			std::vector<size_t> filter = input[1];
+			filter[0] = input[0].back(); // output keeps the channels
+			return {
+				convolve_shape_transform(input[0], filter, padding, stride)};
+		}
+};
+/** Simple gate of NAFNet: splits the channels (last dimension) of the input
+ * into two halves and multiplies them elementwise, so the output has half as
+ * many channels as the input. */
+struct SimpleGate : public LayerGraph {
+		static int gate_no;
+		SimpleGate() : LayerGraph(1) {
+			name = "SimpleGate" + std::to_string(gate_no++);
+		}
+		SimpleGate(LayerGraph *in) : LayerGraph(in) {
+			name = "SimpleGate" + std::to_string(gate_no++);
+		}
+		void forward() override;
+		void deserialize_to_onnx(onnx::NodeProto *node) override {
+			node->set_op_type("SimpleGate");
+		}
+		std::vector<std::vector<size_t>> propagate_shape(
+			const std::vector<std::vector<size_t>> &input) override {
+			std::vector<size_t> out = input[0];
+			out.back() /= 2;
+			return {out};
+		}
+};
+/** Rearranges channels into spatial blocks (depth to space): `[batch, h, w,
+ * c * f * f]` becomes `[batch, h * f, w * f, c]`. The channel order matches
+ * PyTorch's `PixelShuffle` (channel `ci * f * f + i * f + j` moves to the
+ * sub-pixel `(i, j)` of channel `ci`). */
+struct PixelShuffle : public LayerGraph {
+		static int shuffle_no;
+		unsigned int factor;
+		PixelShuffle(unsigned int factor = 2) : LayerGraph(1), factor(factor) {
+			name = "PixelShuffle" + std::to_string(shuffle_no++);
+		}
+		PixelShuffle(LayerGraph *in, unsigned int factor = 2)
+			: LayerGraph(in), factor(factor) {
+			name = "PixelShuffle" + std::to_string(shuffle_no++);
+		}
+		void forward() override;
+		void deserialize_to_onnx(onnx::NodeProto *node) override {
+			node->set_op_type("DepthToSpace");
+			auto attr = node->add_attribute();
+			attr->set_name("blocksize");
+			attr->set_i(factor);
+			auto mode = node->add_attribute();
+			mode->set_name("mode");
+			mode->set_s("CRD");
+		}
+		std::vector<std::vector<size_t>> propagate_shape(
+			const std::vector<std::vector<size_t>> &input) override {
+			std::vector<size_t> out = input[0];
+			out[1] *= factor;
+			out[2] *= factor;
+			out[3] /= factor * factor;
+			return {out};
+		}
+};
 
 /** High level layer factories and configuration helpers. */
 namespace FlintDL {
@@ -600,8 +764,9 @@ namespace FlintDL {
  * - `Explicit` uses the `padding` values from the options
  */
 enum class PaddingMode { Valid, Same, Explicit };
-/** Weight initializer kind for trainable weights. */
-enum class InitializerKind { GlorotUniform, Uniform, Constant };
+/** Weight initializer kind for trainable weights. `FanInUniform` is uniform
+ * in +-1/sqrt(fan_in) (PyTorch's default for convolutions). */
+enum class InitializerKind { GlorotUniform, FanInUniform, Uniform, Constant };
 /** Activation layer kind for builder helpers. */
 enum class ActivationKind { None, Relu, Softmax };
 
@@ -663,6 +828,8 @@ inline Variable *make_variable(std::vector<size_t> shape,
 	switch (init_kind) {
 	case InitializerKind::GlorotUniform:
 		return Variable::fromGlorotUniform(shape);
+	case InitializerKind::FanInUniform:
+		return Variable::fromFanInUniform(shape);
 	case InitializerKind::Uniform:
 		return Variable::fromUniformRandom(shape, uniform_min, uniform_max);
 	case InitializerKind::Constant:
@@ -822,6 +989,67 @@ inline AvgPool *avgpool2d(std::array<size_t, 2> kernel_size,
 	Pool2DOptions options;
 	options.stride = stride;
 	return avgpool2d(kernel_size, options);
+}
+
+/**
+ * Connects `in` as the (first) input of `layer` and returns `layer`, e.g.
+ * `x = connect(conv2d(16, {3, 3}, 3), x)`. Layer factories like `conv2d` only
+ * connect the weights, this adds the data input like a sequential model does.
+ */
+template <typename L> inline L *connect(L *layer, LayerGraph *in) {
+	layer->incoming.insert(layer->incoming.begin(), in);
+	in->outgoing.push_back(layer);
+	return layer;
+}
+
+/**
+ * Constructs a depthwise 2D convolution layer (one filter per channel) and
+ * initializes its weights.
+ * - `channels` number of channels of the input (and output)
+ * - `kernel_size` shape of the filter kernels
+ * - `options` control stride, padding, bias and initialization
+ */
+inline DepthwiseConvolve *
+depthwise_conv2d(size_t channels, std::array<size_t, 2> kernel_size,
+				 const Conv2DOptions &options = Conv2DOptions()) {
+	if (channels == 0 || kernel_size[0] == 0 || kernel_size[1] == 0)
+		throw std::runtime_error("depthwise_conv2d expects channels/kernel");
+	Variable *kernel = nullptr;
+	// each output is connected to one input channel over the window
+	const unsigned int window = kernel_size[0] * kernel_size[1];
+	if (options.kernel_initializer == InitializerKind::GlorotUniform) {
+		const float limit = std::sqrt(3.f / window);
+		kernel = Variable::fromUniformRandom(
+			{1, kernel_size[0], kernel_size[1], channels}, -limit, limit);
+	} else if (options.kernel_initializer == InitializerKind::FanInUniform)
+		kernel = Variable::fromFanInUniform(
+			{1, kernel_size[0], kernel_size[1], channels}, window);
+	else
+		kernel = detail::make_variable(
+			{1, kernel_size[0], kernel_size[1], channels},
+			options.kernel_initializer, options.uniform_min,
+			options.uniform_max, options.kernel_constant);
+	Variable *bias = options.use_bias
+						 ? Variable::fromConstant({channels}, options.bias_init)
+						 : nullptr;
+	return new DepthwiseConvolve(
+		detail::resolve_stride_2d(options.stride, kernel_size),
+		detail::resolve_padding_2d(kernel_size, options.padding_mode,
+								   options.padding),
+		kernel, bias);
+}
+
+/** Constructs a layer normalization over `channels` (the last dimension) with
+ * `gamma` initialized to 1 and `beta` to 0. */
+inline LayerNorm *layer_norm(size_t channels, float epsilon = 1e-6f) {
+	return new LayerNorm(Variable::fromConstant({channels}, 1.0f),
+						 Variable::fromConstant({channels}, 0.0f), epsilon);
+}
+
+/** Multiplies the output of `in` per channel with a trainable `[channels]`
+ * scale initialized to `init`. */
+inline Mul *channel_scale(LayerGraph *in, size_t channels, float init = 0.0f) {
+	return new Mul(in, Variable::fromConstant({channels}, init));
 }
 
 /** Constructs a flatten layer. */

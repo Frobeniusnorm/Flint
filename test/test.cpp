@@ -1634,6 +1634,45 @@ TEST_SUITE("Index Optimizations") {
 		CHECK_EQ(20 * 22 + 21, flat_expr.bound.second);
 		CHECK_EQ(map, IndexMap::split(flat_expr, sh.data(), sh.size(), atoms));
 	}
+	TEST_CASE("terms beyond int in an index that fits into int") {
+		// a 1x1 convolution as matmul over the channels, reshaped back into
+		// an image and zero padded (NAFNet). The modulo of the padding offsets
+		// makes single terms of the source index exceed INT_MAX (e.g. 524288 *
+		// 4128) while the index itself is small, they have to be calculated
+		// in 64 bit.
+		const size_t B = 4, H = 128, W = 128, C = 32, F = 64;
+		std::vector<float> x(B * H * W * C), w(C * F);
+		for (size_t i = 0; i < x.size(); i++)
+			x[i] = (i % 17) * 0.25f - 2.0f; // exact sums in float
+		for (size_t i = 0; i < w.size(); i++)
+			w[i] = (float)(i % 5) - 2.0f;
+		const size_t xs[] = {B, H, W, C}, ws[] = {C, F}, flat[] = {B * H * W, C},
+					 img[] = {B, H, W, F}, padded[] = {B, H + 2, W + 2, F},
+					 at[] = {0, 1, 1, 0};
+		FGraphNode *xn = fCreateGraph(x.data(), x.size(), F_FLOAT32, xs, 4);
+		FGraphNode *wn = fCreateGraph(w.data(), w.size(), F_FLOAT32, ws, 2);
+		FGraphNode *res = fextend(
+			freshape(fmatmul(freshape(xn, flat, 2), wn), img, 4), padded, at);
+		res = fCalculateResult(res);
+		const float *r = (const float *)res->result_data->data;
+		size_t wrong = 0;
+		for (size_t b = 0; b < B; b++)
+			for (size_t i = 0; i < H + 2; i++)
+				for (size_t j = 0; j < W + 2; j++)
+					for (size_t f = 0; f < F; f++) {
+						float expected = 0;
+						if (i >= 1 && i <= H && j >= 1 && j <= W)
+							for (size_t c = 0; c < C; c++)
+								expected +=
+									x[((b * H + i - 1) * W + j - 1) * C + c] *
+									w[c * F + f];
+						wrong +=
+							r[((b * (H + 2) + i) * (W + 2) + j) * F + f] !=
+							expected;
+					}
+		CHECK_EQ(0, wrong);
+		fFreeGraph(res);
+	}
 }
 TEST_SUITE("Index atom depths") {
 	static OperationImplementation *impl_of(const FGraphNode *node) {

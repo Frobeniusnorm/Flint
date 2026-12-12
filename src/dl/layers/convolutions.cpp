@@ -5,6 +5,8 @@
 // static values
 // // //
 int Convolve::conv_no = 0;
+bool Convolve::pointwise_as_matmul = true;
+int DepthwiseConvolve::dconv_no = 0;
 int MaxPool::mpool_no = 0;
 int AvgPool::apool_no = 0;
 int GlobalAvgPool::gapool_no = 0;
@@ -45,6 +47,22 @@ static FGraphNode *pad_spatial(FGraphNode *image,
 	return padded ? fextend(image, padded_shape.data(), inclusion_index.data())
 				  : image;
 }
+/** If the convolution only mixes channels (spatial kernel size 1, stride 1,
+ * no padding) */
+static bool is_pointwise(const FGraphNode *weight,
+						 const std::vector<unsigned int> &stride,
+						 const std::vector<unsigned int> &padding) {
+	for (unsigned int i = 1; i < weight->operation.dimensions - 1; i++)
+		if (weight->operation.shape[i] != 1)
+			return false;
+	for (unsigned int s : stride)
+		if (s != 1)
+			return false;
+	for (unsigned int p : padding)
+		if (p != 0)
+			return false;
+	return true;
+}
 void Convolve::forward() {
 #ifdef FLINT_DEBUG
 	if ((incoming.size() != 2 && incoming.size() != 3) ||
@@ -68,9 +86,58 @@ void Convolve::forward() {
 	steps[0] = 1;
 	for (int i = 1; i < steps.size(); i++)
 		steps[i] = stride[i - 1];
+	if (pointwise_as_matmul && is_pointwise(weight, stride, padding)) {
+		// a 1x1 convolution mixes only the channels of each position:
+		// [positions, channels] x [channels, filters]
+		const int dims = image->operation.dimensions;
+		const size_t filters = weight->operation.shape[0];
+		const size_t channels = image->operation.shape[dims - 1];
+		vector<size_t> out_shape(image->operation.shape,
+								 image->operation.shape + dims);
+		out_shape[dims - 1] = filters;
+		size_t positions = 1;
+		for (int i = 0; i < dims - 1; i++)
+			positions *= image->operation.shape[i];
+		const size_t flat_image[] = {positions, channels};
+		const size_t flat_weight[] = {filters, channels};
+		int swap[] = {1, 0};
+		FGraphNode *res =
+			fmatmul(freshape(image, flat_image, 2),
+					ftranspose(freshape(weight, flat_weight, 2), swap));
+		if (bias)
+			res = fadd(res, bias);
+		output[0] = freshape(res, out_shape.data(), dims);
+		return;
+	}
 	image = pad_spatial(image, padding, "convolution");
 	// do the convolution
 	output[0] = fconvolve(image, eweight, steps.data());
+	if (bias)
+		output[0] = fadd(output[0], bias);
+}
+void DepthwiseConvolve::forward() {
+#ifdef FLINT_DEBUG
+	if ((incoming.size() != 2 && incoming.size() != 3) ||
+		incoming[0]->output.size() != 1 || incoming[1]->output.size() != 1 ||
+		(incoming.size() == 3 && incoming[2]->output.size() != 1)) {
+		flogging(F_ERROR, "DepthwiseConvolve expects an image and a kernel as "
+						  "parameters and optionally a bias");
+	}
+#endif
+	using namespace std;
+	// image [batch, spatial..., channels], kernel [1, spatial..., channels]
+	FGraphNode *image = incoming[0]->output[0];
+	FGraphNode *kernel = incoming[1]->output[0];
+	FGraphNode *bias = incoming.size() == 3 ? incoming[2]->output[0] : nullptr;
+	vector<unsigned int> steps(image->operation.dimensions - 1);
+	if (stride.size() + 1 != steps.size())
+		flogging(F_ERROR,
+				 "Invalid stride size for depthwise convolution layer.");
+	steps[0] = 1;
+	for (size_t i = 1; i < steps.size(); i++)
+		steps[i] = stride[i - 1];
+	image = pad_spatial(image, padding, "depthwise convolution");
+	output[0] = fdepth_convolve(image, kernel, steps.data());
 	if (bias)
 		output[0] = fadd(output[0], bias);
 }

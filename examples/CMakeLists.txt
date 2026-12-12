@@ -55,6 +55,16 @@ if(${DEEP_LEARNING})
 	add_custom_command(TARGET mnist_train
 					   POST_BUILD
 					   COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:mnist_train> ${PROJECT_SOURCE_DIR}/mnist/mnist_train)
+
+	add_executable(nafnet nafnet/nafnet.cpp)
+	set_property(TARGET nafnet PROPERTY CXX_STANDARD 20)
+	target_link_libraries(nafnet PRIVATE flint ${Protobuf_LIBRARIES} OpenCL::OpenCL absl::base absl::strings)
+	target_include_directories(nafnet PRIVATE "${FLINT_BUILD_INCLUDE_ROOT}" "${CMAKE_BINARY_DIR}")
+	target_link_options(nafnet PRIVATE "-Wl,--copy-dt-needed-entries")
+	add_dependencies(nafnet flint)
+	add_custom_command(TARGET nafnet
+					   POST_BUILD
+					   COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:nafnet> ${PROJECT_SOURCE_DIR}/nafnet/nafnet)
 else()
-	message(STATUS "DEEP_LEARNING=OFF: skipping mnist and resnet examples")
+	message(STATUS "DEEP_LEARNING=OFF: skipping mnist, resnet and nafnet examples")
 endif()

@@ -3,6 +3,7 @@
 #include <limits>
 //
 int BatchNorm::bnorm_no = 0;
+int LayerNorm::lnorm_no = 0;
 //
 void BatchNorm::forward() {
 #ifdef FLINT_DEBUG
@@ -108,4 +109,25 @@ void Dropout::forward() {
 	} else {
 		output[0] = in;
 	}
+}
+void LayerNorm::forward() {
+#ifdef FLINT_DEBUG
+	if (incoming.size() != 3 || incoming[0]->output.size() != 1 ||
+		incoming[1]->output.size() != 1 || incoming[2]->output.size() != 1)
+		flogging(F_ERROR,
+				 "LayerNorm expects an input, a gamma and a beta as inputs");
+#endif
+	FGraphNode *x = incoming[0]->output[0];
+	FGraphNode *gamma = incoming[1]->output[0];
+	FGraphNode *beta = incoming[2]->output[0];
+	const int last = x->operation.dimensions - 1;
+	const unsigned int channels = x->operation.shape[last];
+	// statistics per position over the channels
+	FGraphNode *mean = fdiv_cf(freduce_sum(x, last), (float)channels);
+	FGraphNode *centered = fsub_g(x, fexpand(mean, last, channels));
+	FGraphNode *var =
+		fdiv_cf(freduce_sum(fmul_g(centered, centered), last), (float)channels);
+	FGraphNode *rstd = fdiv_icf(1.0f, fsqrt_g(fadd_cf(var, epsilon)));
+	FGraphNode *normalized = fmul_g(centered, fexpand(rstd, last, channels));
+	output[0] = fadd_g(fmul_g(normalized, gamma), beta);
 }

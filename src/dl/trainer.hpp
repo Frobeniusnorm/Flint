@@ -272,6 +272,15 @@ struct Optimizer {
 		 */
 		virtual FGraphNode *optimize(FGraphNode *weight,
 									 FGraphNode *gradient) = 0;
+		/**
+		 * Like `optimize(weight, gradient)`, but `slot` identifies the
+		 * variable (the trainer passes the index of the weight in the model),
+		 * so optimizers with a state (e.g. momentum) can keep it per variable.
+		 */
+		virtual FGraphNode *optimize(size_t slot, FGraphNode *weight,
+									 FGraphNode *gradient) {
+			return optimize(weight, gradient);
+		}
 		/** Human readable optimizer name used in model reports. */
 		virtual std::string name() const { return "Optimizer"; }
 		/** Human readable optimizer description used in model reports. */
@@ -291,23 +300,34 @@ struct Adam : public Optimizer {
 			 float epsilon = std::numeric_limits<float>::epsilon())
 			: epsilon(epsilon), learning_rate(learning_rate), b1(b1), b2(b2) {}
 		~Adam() {
-			if (m) {
-				m->reference_counter--;
-				fFreeGraph(m);
-			}
-			if (v) {
-				v->reference_counter--;
-				fFreeGraph(v);
-			}
+			for (State &state : states)
+				state.release();
 		}
-		FGraphNode *optimize(FGraphNode *weight, FGraphNode *gradient) override;
+		/** Optimizes a single variable (uses the state of slot 0). */
+		FGraphNode *optimize(FGraphNode *weight, FGraphNode *gradient) override {
+			return optimize(0, weight, gradient);
+		}
+		FGraphNode *optimize(size_t slot, FGraphNode *weight,
+							 FGraphNode *gradient) override;
 		std::string name() const override { return "Adam"; }
 		std::string description() const override;
 
 	private:
-		FGraphNode *m = nullptr;
-		FGraphNode *v = nullptr;
-		size_t t = 1;
+		/** first and second moment and time step of one variable */
+		struct State {
+				FGraphNode *m = nullptr;
+				FGraphNode *v = nullptr;
+				size_t t = 1;
+				void release() {
+					for (FGraphNode **node : {&m, &v})
+						if (*node) {
+							(*node)->reference_counter--;
+							fFreeGraph(*node);
+							*node = nullptr;
+						}
+				}
+		};
+		std::vector<State> states;
 };
 struct LossFunction {
 		/**
@@ -334,6 +354,49 @@ struct CrossEntropyLoss : public LossFunction {
 								   FGraphNode *expected) override;
 		std::string name() const override { return "Cross Entropy"; }
 		std::string description() const override;
+};
+/** Base for losses that compare two images (or other tensors) sample by
+ * sample. They return one value per sample of the batch (`[batch]`), which
+ * sums up to the mean loss of the batch. */
+struct SampleLoss : public LossFunction {
+	protected:
+		/** mean of `x` per sample (over everything but the first dimension) */
+		static FGraphNode *sample_mean(FGraphNode *x);
+};
+/** Mean squared error: `mean((actual - expected)^2)` */
+struct MSELoss : public SampleLoss {
+		FGraphNode *calculate_loss(FGraphNode *actual,
+								   FGraphNode *expected) override;
+		std::string name() const override { return "MSE"; }
+		std::string description() const override {
+			return "Mean squared error: mean((actual - expected)^2).";
+		}
+};
+/** Charbonnier loss, a differentiable L1 loss:
+ * `mean(sqrt((actual - expected)^2 + epsilon^2))` */
+struct CharbonnierLoss : public SampleLoss {
+		float epsilon;
+		CharbonnierLoss(float epsilon = 1e-3f) : epsilon(epsilon) {}
+		FGraphNode *calculate_loss(FGraphNode *actual,
+								   FGraphNode *expected) override;
+		std::string name() const override { return "Charbonnier"; }
+		std::string description() const override {
+			return "Charbonnier loss: mean(sqrt((actual - expected)^2 + "
+				   "eps^2)), eps = " +
+				   std::to_string(epsilon) + ".";
+		}
+};
+/** Negative peak signal to noise ratio in dB for images in [0, 1], averaged
+ * over the samples of the batch (the loss of NAFNet):
+ * `10 * log10(mean((actual - expected)^2) + 1e-8)`. The reported loss is
+ * therefore `-PSNR`. */
+struct PSNRLoss : public SampleLoss {
+		FGraphNode *calculate_loss(FGraphNode *actual,
+								   FGraphNode *expected) override;
+		std::string name() const override { return "PSNR"; }
+		std::string description() const override {
+			return "Negative PSNR in dB: 10 * log10(mse + 1e-8) per sample.";
+		}
 };
 struct TrainingMetrics {
 		/** if true a epoch has been trained, else it returns the

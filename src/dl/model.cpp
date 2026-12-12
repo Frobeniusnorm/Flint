@@ -3,7 +3,10 @@
 #include "flint.h"
 #include "layers.hpp"
 #include "onnx.proto3.pb.h"
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <list>
@@ -311,86 +314,73 @@ FGraphNode *GraphModel::operator()(
 		time_per_layer) {
 	return this->operator()(std::vector{in}, time_per_layer)[0];
 }
+/** Appends `layer` and everything it depends on to `order` so that every
+ * layer comes after its inputs (depth first post-order, every layer once). */
+static void topological_order(LayerGraph *layer,
+							  std::set<LayerGraph *> &visited,
+							  std::vector<LayerGraph *> &order) {
+	// iterative, deep models would overflow the stack otherwise
+	std::vector<std::pair<LayerGraph *, size_t>> stack;
+	if (!layer || !visited.insert(layer).second)
+		return;
+	stack.push_back({layer, 0});
+	while (!stack.empty()) {
+		auto &[curr, next_input] = stack.back();
+		if (next_input < curr->incoming.size()) {
+			LayerGraph *in = curr->incoming[next_input++];
+			if (in && visited.insert(in).second)
+				stack.push_back({in, 0});
+			continue;
+		}
+		order.push_back(curr);
+		stack.pop_back();
+	}
+}
 std::vector<FGraphNode *> GraphModel::operator()(
 	std::vector<FGraphNode *> in,
 	std::optional<std::reference_wrapper<std::map<LayerGraph *, long>>>
 		time_per_layer) {
 	using namespace std;
-	list<LayerGraph *> todo;
-	set<LayerGraph *> visited;
-	// BEGIN cache
-	int cache_idx = 0;
-	// END cache
-	//	set<FGraphNode *> holding = {in};
+	set<LayerGraph *> ready;
 	for (int i = 0; i < in.size(); i++) {
 		InputNode *inp = input[i];
 		inp->nodes.clear();
 		inp->nodes.push_back(in[i]);
 		inp->forward();
-		todo.insert(todo.begin(), inp->outgoing.begin(), inp->outgoing.end());
-		visited.insert(inp);
+		ready.insert(inp);
 	}
-	// todo.push_back(nullptr); // as a marker that the holding reference
-	//							 // can be removed
 	for (Variable *v : weights) {
 		v->forward();
-		visited.insert(v);
+		ready.insert(v);
 	}
-	while (!todo.empty()) {
-		LayerGraph *curr = todo.front();
-		todo.pop_front();
-		// check if previous layers have been visited
-		bool all_run = true;
-		for (LayerGraph *in : curr->incoming) {
-			if (!visited.contains(in)) {
-				todo.push_back(in);
-				all_run = false;
-			}
-		}
-		if (!all_run) {
-			todo.push_back(curr);
+	// every layer runs once, after all of its inputs
+	set<LayerGraph *> visited;
+	vector<LayerGraph *> order;
+	for (LayerGraph *out : output)
+		topological_order(out, visited, order);
+	for (LayerGraph *curr : order) {
+		if (ready.contains(curr))
 			continue;
+		if (time_per_layer.has_value()) {
+			auto &layer_timings = time_per_layer->get();
+			const auto layer_start = std::chrono::steady_clock::now();
+			curr->forward();
+			OCLCompilerThread::memory_barrier();
+			const auto layer_end = std::chrono::steady_clock::now();
+			const long elapsed_ns =
+				std::chrono::duration_cast<std::chrono::nanoseconds>(
+					layer_end - layer_start)
+					.count();
+			layer_timings[curr] += elapsed_ns;
+		} else {
+			curr->forward();
+			OCLCompilerThread::memory_barrier();
 		}
-		if (curr && visited.insert(curr).second) {
-			if (time_per_layer.has_value()) {
-				auto &layer_timings = time_per_layer->get();
-				const auto layer_start = std::chrono::steady_clock::now();
-				curr->forward();
-				OCLCompilerThread::memory_barrier();
-				const auto layer_end = std::chrono::steady_clock::now();
-				const long elapsed_ns =
-					std::chrono::duration_cast<std::chrono::nanoseconds>(
-						layer_end - layer_start)
-						.count();
-				layer_timings[curr] += elapsed_ns;
-			} else {
-				curr->forward();
-				OCLCompilerThread::memory_barrier();
-			}
-			if (std::find(output.begin(), output.end(), curr) != output.end()) {
-				for (FGraphNode *out : curr->output) {
-					out->reference_counter++;
-				}
-			}
-			// add the children bfs
-			for (LayerGraph *layer : curr->outgoing) {
-				auto ex = std::find(todo.begin(), todo.end(), layer);
-				if (ex != todo.end())
-					todo.erase(ex);
-				todo.push_back(layer);
+		if (std::find(output.begin(), output.end(), curr) != output.end()) {
+			for (FGraphNode *out : curr->output) {
+				out->reference_counter++;
 			}
 		}
-		//  else {
-		//		flogging(F_INFO, "Clearing");
-		//		for (FGraphNode *h : holding) {
-		//			h->reference_counter--;
-		//			// maybe it is already no longer needed
-		//			fFreeGraph(h);
-		//		}
-		//		holding.clear();
-		//		if (!todo.empty() && todo.front() != nullptr)
-		//			todo.push_back(nullptr);
-		//	}
 	}
 	vector<FGraphNode *> outputs;
 	for (LayerGraph *outg : output) {
@@ -541,4 +531,86 @@ GraphModel::shape_interference(std::vector<std::vector<size_t>> input_shapes) {
 		}
 	}
 	return model_output_shapes;
+}
+static const char WEIGHTS_MAGIC[4] = {'F', 'L', 'W', '1'};
+bool GraphModel::save_weights(const std::string &path) {
+	using namespace std;
+	ofstream out(path, ios::binary | ios::trunc);
+	if (!out)
+		return false;
+	out.write(WEIGHTS_MAGIC, sizeof(WEIGHTS_MAGIC));
+	const uint64_t count = weights.size();
+	out.write((const char *)&count, sizeof(count));
+	for (Variable *w : weights) {
+		size_t bytes = 0;
+		char *data = fserialize(w->node, &bytes);
+		if (!data)
+			return false;
+		const uint64_t size = bytes;
+		out.write((const char *)&size, sizeof(size));
+		out.write(data, bytes);
+		free(data);
+	}
+	return (bool)out;
+}
+bool GraphModel::load_weights(const std::string &path) {
+	using namespace std;
+	ifstream in(path, ios::binary);
+	char magic[4];
+	uint64_t count = 0;
+	if (!in.read(magic, sizeof(magic)) ||
+		memcmp(magic, WEIGHTS_MAGIC, sizeof(magic)) != 0 ||
+		!in.read((char *)&count, sizeof(count))) {
+		flogging(F_WARNING, "Not a weight file: " + path);
+		return false;
+	}
+	if (count != weights.size()) {
+		flogging(F_WARNING, "Weight file has " + to_string(count) +
+								" weights, the model " +
+								to_string(weights.size()));
+		return false;
+	}
+	vector<FGraphNode *> loaded;
+	auto discard = [&]() {
+		for (FGraphNode *node : loaded)
+			fFreeGraph(node);
+		return false;
+	};
+	for (Variable *w : weights) {
+		uint64_t size = 0;
+		if (!in.read((char *)&size, sizeof(size)))
+			return discard();
+		vector<char> data(size);
+		if (!in.read(data.data(), size))
+			return discard();
+		FGraphNode *node = fdeserialize(data.data(), nullptr);
+		if (!node)
+			return discard();
+		loaded.push_back(node);
+		const FOperation &a = node->operation, &b = w->node->operation;
+		if (a.dimensions != b.dimensions || a.data_type != b.data_type ||
+			!equal(a.shape, a.shape + a.dimensions, b.shape)) {
+			flogging(F_WARNING, "Shape of weight " + w->name +
+									" does not match the weight file");
+			return discard();
+		}
+	}
+	for (size_t i = 0; i < weights.size(); i++) {
+		Variable *w = weights[i];
+		w->node->reference_counter--;
+		fFreeGraph(w->node);
+		w->node = loaded[i];
+		w->node->reference_counter++;
+	}
+	return true;
+}
+size_t GraphModel::parameter_count() const {
+	size_t total = 0;
+	for (const Variable *w : weights) {
+		size_t entries = 1;
+		for (unsigned int i = 0; i < w->node->operation.dimensions; i++)
+			entries *= w->node->operation.shape[i];
+		total += entries;
+	}
+	return total;
 }

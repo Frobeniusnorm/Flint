@@ -50,6 +50,21 @@ struct GraphModel {
 		 */
 		std::vector<std::vector<size_t>>
 		shape_interference(std::vector<std::vector<size_t>> input_shapes);
+		/**
+		 * Stores the values of all weights (in the order of `weights`) in a
+		 * binary file. Unlike `serialize_onnx` this works for every layer,
+		 * but the file can only be loaded into a model with the same
+		 * architecture (built by the same code). Returns false on failure.
+		 */
+		bool save_weights(const std::string &path);
+		/**
+		 * Loads weights stored with `save_weights` into this model. The
+		 * number and shapes of the weights have to match. Returns false on
+		 * failure (the model is unchanged then).
+		 */
+		bool load_weights(const std::string &path);
+		/** Number of trainable parameters (entries of all weights). */
+		size_t parameter_count() const;
 		/** Loads an ONNX model from disk. */
 		static GraphModel *load_model(std::string path);
 		/** Builds a sequential model from the given list of layers. */

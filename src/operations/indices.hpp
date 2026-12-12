@@ -13,6 +13,7 @@
  * limitations under the License. */
 #pragma once
 #include "../../flint.h"
+#include <climits>
 #include <cstddef>
 #include <string>
 #include <utility>
@@ -25,12 +26,14 @@ struct IndexAtom {
 		std::pair<long, long> bound; // value bounds, inclusive
 		std::string name;			 // a variable needs a name
 		unsigned int depth;			 // depth (regarding nested loops)
-		bool inlined; // whether the value only exists where it is read
-		bool loop_var; // whether this index iterates in a loop / for kernel dispatch
+		bool inlined;  // whether the value only exists where it is read
+		bool loop_var; // whether this index iterates in a loop / for kernel
+					   // dispatch
 		IndexAtom() = default;
 		IndexAtom(std::pair<long, long> bound, std::string name,
 				  unsigned int depth, bool inlined = false, bool loop = false)
-			: bound(bound), name(name), depth(depth), inlined(inlined), loop_var(loop) {}
+			: bound(bound), name(name), depth(depth), inlined(inlined),
+			  loop_var(loop) {}
 };
 /**
  * Holds an expression a + c1 * atom1 + c2 * atom2 + ...
@@ -50,18 +53,42 @@ struct IndexExpr {
 		std::string to_code(const std::vector<IndexAtom> &atoms) const {
 			if (exprs.empty())
 				return std::to_string(a);
-			std::string res = a != 0 ? std::to_string(a) : "";
+			// for the atoms
+			const bool wide = needs_long(atoms);
+			std::string res =
+				a != 0 ? std::to_string(a) + (wide ? "L" : "") : "";
 			for (const auto &[c, atom] : exprs) {
 				const long factor = c < 0 ? -c : c;
 				if (!res.empty())
 					res += c < 0 ? " - " : " + ";
 				else if (c < 0)
 					res += "-";
-				res += factor == 1
-						   ? atoms[atom].name
-						   : std::to_string(factor) + " * " + atoms[atom].name;
+				if (factor != 1)
+					res += std::to_string(factor) + (wide ? "L * " : " * ") +
+						   atoms[atom].name;
+				else if (wide && res.empty()) // makes the sum long
+					res += "(long)" + atoms[atom].name;
+				else
+					res += atoms[atom].name;
 			}
 			return exprs.size() == 1 && a == 0 ? res : "(" + res + ")";
+		}
+		bool needs_long(const std::vector<IndexAtom> &atoms) const {
+			auto outside = [](long lo, long hi) {
+				return lo < INT_MIN || hi > INT_MAX;
+			};
+			long low = a, upper = a;
+			bool wide = outside(low, upper);
+			for (const auto &[c, atom] : exprs) {
+				const std::pair<long, long> &ab = atoms[atom].bound;
+				const long tlo = c >= 0 ? c * ab.first : c * ab.second;
+				const long thi = c >= 0 ? c * ab.second : c * ab.first;
+				low += tlo;
+				upper += thi;
+				wide |= outside(tlo, thi);
+			}
+			wide |= outside(low, upper);
+			return wide;
 		}
 		void derive_bound(const std::vector<IndexAtom> &atoms) {
 			bound = {a, a};

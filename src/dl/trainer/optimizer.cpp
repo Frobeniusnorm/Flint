@@ -422,19 +422,16 @@ void NetworkMetricReporter::report_finished() {
 	flogging(F_VERBOSE, "Shutting down network reporter.");
 }
 
-FGraphNode *Adam::optimize(FGraphNode *weight, FGraphNode *gradient) {
+FGraphNode *Adam::optimize(size_t slot, FGraphNode *weight,
+						   FGraphNode *gradient) {
+	if (slot >= states.size())
+		states.resize(slot + 1);
+	State &state = states[slot];
+	FGraphNode *&m = state.m;
+	FGraphNode *&v = state.v;
 	if (!m || !same_shape(m, weight) ||
 		m->operation.data_type != weight->operation.data_type) {
-		if (m) {
-			m->reference_counter--;
-			fFreeGraph(m);
-			m = nullptr;
-		}
-		if (v) {
-			v->reference_counter--;
-			fFreeGraph(v);
-			v = nullptr;
-		}
+		state.release();
 		if (weight->operation.data_type == F_FLOAT32) {
 			m = fconstant_f(0.0, weight->operation.shape,
 							weight->operation.dimensions);
@@ -448,7 +445,7 @@ FGraphNode *Adam::optimize(FGraphNode *weight, FGraphNode *gradient) {
 		}
 		m->reference_counter++;
 		v->reference_counter++;
-		t = 1;
+		state.t = 1;
 	}
 
 	FGraphNode *new_m_expr =
@@ -459,16 +456,13 @@ FGraphNode *Adam::optimize(FGraphNode *weight, FGraphNode *gradient) {
 	FGraphNode *new_v = materialize_graph(new_v_expr);
 	new_m->reference_counter++;
 	new_v->reference_counter++;
-	m->reference_counter--;
-	v->reference_counter--;
-	fFreeGraph(m);
-	fFreeGraph(v);
+	state.release();
 	m = new_m;
 	v = new_v;
 
-	FGraphNode *mh = fdiv_cf(m, (1 - std::pow(b1, t)));
-	FGraphNode *vh = fdiv_cf(v, (1 - std::pow(b2, t)));
-	t += 1;
+	FGraphNode *mh = fdiv_cf(m, (1 - std::pow(b1, state.t)));
+	FGraphNode *vh = fdiv_cf(v, (1 - std::pow(b2, state.t)));
+	state.t += 1;
 	FGraphNode *new_weight_expr =
 		fsub_g(weight, fdiv_g(fmul_cf(mh, learning_rate),
 							  fadd_cf(fsqrt_g(vh), epsilon)));
@@ -592,7 +586,7 @@ TrainingMetrics Trainer::train_epoch() {
 		}
 		for (size_t j = 0; j < gradients.size(); j++) {
 			FGraphNode *new_weight =
-				optimizer->optimize(weights[j], gradients[j]);
+				optimizer->optimize(j, weights[j], gradients[j]);
 			new_weight->reference_counter++;
 			model->weights[j]->node->reference_counter--;
 			fFreeGraph(model->weights[j]->node);

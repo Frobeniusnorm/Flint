@@ -13,6 +13,19 @@ The dataset can be downloaded with the `download.sh` script. `mnist_train` print
 Options: `--epochs n`, `--batches n` (stop after n batches), `--batch-size n`, `--debug` (logs every kernel with its execution time).
 For a live view of the training replace the reporter by a `NetworkMetricReporter` and open `visualization/index.html` in a browser (preferably firefox).
 
+## NAFNet
+Image denoising with NAFNet ("Simple Baselines for Image Restoration", Chen et al. 2022), built from the layers of the deep learning library (`LayerNorm`, `DepthwiseConvolve`, `SimpleGate`, `PixelShuffle`, `Mul`). One binary with three commands:
+
+```
+./nafnet bench [--preset tiny|small|sidd32|sidd64] [--size 256] [--batch-size 1] [--iters 10] [--train]
+./nafnet train --data DIR [--sigma 25 | 0-50] [--patch 128] [--batch-size 4] [--iters 20000] [--weights nafnet.weights]
+./nafnet denoise --weights nafnet.weights --in photo.jpg --out photo_denoised.png [--sigma 25] [--tile 512]
+```
+`bench` needs no data: forward passes on random input, or with `--train` training steps on synthetic images.
+`train` takes either a directory of clean images (synthetic gaussian noise is added) or a directory with `noisy/` and `clean/` subdirectories holding pairs with equal file names. It trains on random crops with the PSNR loss, Adam (betas 0.9, 0.9) and a cosine learning rate decay, and stores the best weights (plus the architecture in `<weights>.cfg`) after every validation.
+`denoise` processes images of any size in overlapping tiles; with `--sigma` it adds synthetic noise first and reports the PSNR.
+`--conv-1x1 convolve` runs 1x1 convolutions through `fconvolve` instead of a matrix multiplication, `--debug` logs every kernel.
+
 ## Building
 With CMake:
 

@@ -1657,7 +1657,6 @@ FGraphNode *fdepth_convolve(FGraphNode *a, FGraphNode *kernel,
 				 "have same shape in their last dimension!");
 		return nullptr;
 	}
-	const bool multidepth = ao.dimensions < bo.dimensions;
 	// create sliding windows of a
 	// fsliding_window, window sizes are [kernel_1, ..., kernel_n, C]
 	unsigned int actual_steps[ao.dimensions];

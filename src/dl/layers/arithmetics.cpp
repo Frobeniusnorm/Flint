@@ -1,10 +1,14 @@
 #include "../layers.hpp"
 #include "flint.h"
+#include <algorithm>
+#include <vector>
 // // //
 // static data
 // // //
 int Add::add_no = 0;
 int Connected::connected_no = 0;
+int Mul::mul_no = 0;
+int SimpleGate::gate_no = 0;
 // // //
 // implementations
 // // //
@@ -74,4 +78,53 @@ void Connected::forward() {
 		}
 		output[0] = fadd(output[0], bias);
 	}
+}
+/** Broadcasts the dimensions of size 1 of `a` to the sizes in `target` (which
+ * has the same number of dimensions). */
+static FGraphNode *broadcast_singletons(FGraphNode *a, const size_t *target) {
+	const int dims = a->operation.dimensions;
+	std::vector<int> repetitions(dims, 0); // additional repetitions
+	bool repeat = false;
+	for (int i = 0; i < dims; i++)
+		if (a->operation.shape[i] == 1 && target[i] != 1) {
+			repetitions[i] = target[i] - 1;
+			repeat = true;
+		}
+	return repeat ? frepeat(a, repetitions.data()) : a;
+}
+void Mul::forward() {
+#ifdef FLINT_DEBUG
+	if (incoming.size() != 2 || incoming[0]->output.size() != 1 ||
+		incoming[1]->output.size() != 1)
+		flogging(F_ERROR, "Mul expects exactly two inputs");
+#endif
+	FGraphNode *a = incoming[0]->output[0];
+	FGraphNode *b = incoming[1]->output[0];
+	if (a->operation.dimensions == b->operation.dimensions) {
+		const int dims = a->operation.dimensions;
+		std::vector<size_t> target(dims);
+		for (int i = 0; i < dims; i++)
+			target[i] = std::max(a->operation.shape[i], b->operation.shape[i]);
+		a = broadcast_singletons(a, target.data());
+		b = broadcast_singletons(b, target.data());
+	}
+	output[0] = fmul(a, b);
+}
+void SimpleGate::forward() {
+#ifdef FLINT_DEBUG
+	if (incoming.size() != 1 || incoming[0]->output.size() != 1)
+		flogging(F_ERROR, "SimpleGate expects exactly one input");
+#endif
+	FGraphNode *in = incoming[0]->output[0];
+	const int dims = in->operation.dimensions;
+	const long half = in->operation.shape[dims - 1] / 2;
+	std::vector<long> start(dims, 0), end(dims);
+	for (int i = 0; i < dims; i++)
+		end[i] = in->operation.shape[i];
+	end[dims - 1] = half;
+	FGraphNode *first = fslice(in, start.data(), end.data());
+	start[dims - 1] = half;
+	end[dims - 1] = 2 * half;
+	FGraphNode *second = fslice(in, start.data(), end.data());
+	output[0] = fmul(first, second);
 }
