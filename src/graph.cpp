@@ -236,6 +236,23 @@ static const double LAUNCH_COST = 1 << 16;
 static const double WORK_ITEM_LIMIT = 1 << 14;
 /** Work items that keep a gpu busy no matter how long each of them runs */
 static const size_t MIN_WORK_ITEMS = 1 << 14;
+/** For chains of operations that only remap the index the result is 
+ * the smallest node along the chain, else the elements of `node` itself.
+ * (usefull for intermediate storing; we want the smallest root if possible).*/
+static size_t remapped_elements(const FGraphNode *node) {
+	size_t smallest = elements(node->operation);
+	while (remaps_index(node) && !node->result_data) {
+		size_t largest_pred = 0;
+		for (int j = 0; j < node->num_predecessor; j++)
+			largest_pred = std::max(largest_pred,
+									elements(node->predecessors[j]->operation));
+		smallest = std::min(smallest, largest_pred);
+		if (node->num_predecessor != 1)
+			break;
+		node = node->predecessors[0];
+	}
+	return smallest;
+}
 /** Executes the nodes below `root` that are cheaper to store than to
  * calculate once per evaluation if they were fused into it. */
 static void execute_subgraphs(FGraphNode *root) {
@@ -246,7 +263,12 @@ static void execute_subgraphs(FGraphNode *root) {
 		// calculated once per evaluation
 		double saved = 0;
 		for (size_t i = 1; i < nodes.size(); i++) {
-			const double n = elements(nodes[i].node->operation);
+			const size_t n = elements(nodes[i].node->operation);
+			// a remapping that enlarges what it reads (repeat, padding,
+			// windows) holds no more information than its parameters, storing
+			// them instead is as good and smaller
+			if (n > remapped_elements(nodes[i].node))
+				continue;
 			const double saves = (nodes[i].evals - 1) * nodes[i].cost * n -
 								 MATERIALIZE_COST * n - LAUNCH_COST;
 			if (saves > saved) {

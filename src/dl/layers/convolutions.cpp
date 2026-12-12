@@ -77,8 +77,6 @@ void Convolve::forward() {
 	FGraphNode *weight = incoming[1]->output[0];
 	FGraphNode *image = incoming[0]->output[0];
 	FGraphNode *bias = incoming.size() == 3 ? incoming[2]->output[0] : nullptr;
-	// expand kernel s.t. it matches the batch size
-	FGraphNode *eweight = fexpand(weight, 1, 1);
 	using namespace std;
 	vector<unsigned int> steps(stride.size() + 1);
 	if (steps.size() != image->operation.dimensions - 1)
@@ -111,6 +109,7 @@ void Convolve::forward() {
 	}
 	image = pad_spatial(image, padding, "convolution");
 	// do the convolution
+	FGraphNode *eweight = fexpand(weight, 1, 1);
 	output[0] = fconvolve(image, eweight, steps.data());
 	if (bias)
 		output[0] = fadd(output[0], bias);
