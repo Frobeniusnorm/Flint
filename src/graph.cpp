@@ -151,7 +151,7 @@ static bool gradient_reads_parameters(const FGraphNode *node) {
  * used for early-execution. Every consumer is in front of what it reads. */
 static std::vector<NodeEstimate> estimate_evals(FGraphNode *root) {
 	using namespace std;
-
+	// TODO Really high runtime!
 	unordered_map<FGraphNode *, size_t> index = {{root, 0}};
 	vector<NodeEstimate> nodes = {{root}};
 	for (size_t i = 0; i < nodes.size(); i++) {
